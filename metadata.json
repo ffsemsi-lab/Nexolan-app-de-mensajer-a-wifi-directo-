@@ -1,0 +1,6 @@
+{
+  "name": "NexoLAN",
+  "description": "Mensajería instantánea, audios, archivos y llamadas por red Wi-Fi local sin internet, lista para compilar a APK en Android vía GitHub.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

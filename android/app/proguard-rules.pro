@@ -1,0 +1,2 @@
+-keep class com.nexolan.app.MainActivity$NativeBridge { *; }
+-keepattributes JavascriptInterface
