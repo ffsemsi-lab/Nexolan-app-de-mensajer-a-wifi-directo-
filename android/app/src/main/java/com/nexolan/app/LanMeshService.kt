@@ -74,6 +74,10 @@ object LanMeshBus {
         serviceRef?.syncStateToUi()
     }
 
+    fun syncStateToUi() {
+        serviceRef?.syncStateToUi()
+    }
+
     fun detachUi() {
         eventSink = null
     }
@@ -478,13 +482,19 @@ class LanMeshService : Service() {
                 }.toString().toByteArray(Charsets.UTF_8)
 
                 val targets = getWifiBroadcastAddresses()
-                DatagramSocket().use { ds ->
-                    ds.broadcast = true
+                var ds: DatagramSocket? = null
+                try {
+                    ds = DatagramSocket().apply { broadcast = true }
                     for (addr in targets) {
                         try {
                             ds.send(DatagramPacket(payload, payload.size, addr, BEACON_PORT))
                         } catch (_: Exception) {
                         }
+                    }
+                } finally {
+                    try {
+                        ds?.close()
+                    } catch (_: Exception) {
                     }
                 }
             } catch (_: Exception) {
@@ -672,6 +682,7 @@ class LanMeshService : Service() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun processNextResolve() {
         if (!resolvingNow.compareAndSet(false, true)) return
         val next = resolveQueue.poll()
@@ -684,7 +695,6 @@ class LanMeshService : Service() {
             resolvingNow.set(false)
             return
         }
-        @Suppress("DEPRECATION")
         mgr.resolveService(next, object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 resolvingNow.set(false)

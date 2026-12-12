@@ -137,7 +137,7 @@ class MainActivity : AppCompatActivity() {
         LanMeshBus.uiVisible = true
         ContextCompat.startForegroundService(this, Intent(this, LanMeshService::class.java))
         LanMeshBus.flushPending()
-        LanMeshBus.attachServiceIfNeeded()
+        LanMeshBus.syncStateToUi()
     }
 
     override fun onPause() {
@@ -161,7 +161,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveDataUriToDownloads(url: String, fallbackMime: String?) {
         val commaIdx = url.indexOf(',')
-        if (commaIdx <= 0) return
+        if (commaIdx < 5) return
         val header = url.substring(5, commaIdx)
         val mime = header.substringBefore(';').ifBlank { fallbackMime ?: "application/octet-stream" }
         val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
@@ -267,8 +267,4 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun isBackgroundServiceRunning(): Boolean = true
     }
-}
-
-private fun LanMeshBus.attachServiceIfNeeded() {
-    syncStateToUi()
 }
