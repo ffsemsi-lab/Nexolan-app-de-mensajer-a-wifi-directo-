@@ -17,6 +17,23 @@ declare global {
   interface Window {
     NexoLanNative?: NexoLanNativeBridge;
     __nexolanNativeEvent?: (eventJson: string) => void;
+    __nexolanHandleBack?: () => boolean;
+  }
+}
+
+function safeGetStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -46,30 +63,30 @@ export function getOrCreateLocalPeerId(): string {
     try {
       const info = JSON.parse(window.NexoLanNative.getDeviceInfo());
       if (info?.id) {
-        localStorage.setItem(key, info.id);
+        safeSetStorage(key, info.id);
         return info.id;
       }
     } catch {
       // Fallback below
     }
   }
-  const existing = localStorage.getItem(key);
+  const existing = safeGetStorage(key);
   if (existing) return existing;
   const generated = `dev-${Math.random().toString(36).slice(2, 10)}`;
-  localStorage.setItem(key, generated);
+  safeSetStorage(key, generated);
   return generated;
 }
 
 export function getOrCreateDeviceName(): string {
   const key = 'nexolan_device_name';
-  const existing = localStorage.getItem(key);
+  const existing = safeGetStorage(key);
   if (existing) return existing;
 
   if (window.NexoLanNative?.getDeviceInfo) {
     try {
       const info = JSON.parse(window.NexoLanNative.getDeviceInfo());
       if (info?.model) {
-        localStorage.setItem(key, info.model);
+        safeSetStorage(key, info.model);
         return info.model;
       }
     } catch {
@@ -85,7 +102,7 @@ export function getOrCreateDeviceName(): string {
       : kind === 'tablet'
         ? `Tablet ${suffix}`
         : `Equipo ${suffix}`;
-  localStorage.setItem(key, label);
+  safeSetStorage(key, label);
   return label;
 }
 
@@ -308,7 +325,7 @@ export class LanTransport {
 
   rename(nextName: string) {
     this.peerName = nextName;
-    localStorage.setItem('nexolan_device_name', nextName);
+    safeSetStorage('nexolan_device_name', nextName);
     if (isAndroidApkRuntime() && window.NexoLanNative?.setDeviceName) {
       window.NexoLanNative.setDeviceName(nextName);
       return;

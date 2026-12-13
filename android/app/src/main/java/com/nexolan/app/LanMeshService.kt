@@ -65,8 +65,15 @@ object LanMeshBus {
     @Volatile
     private var serviceRef: LanMeshService? = null
 
+    @Volatile
+    private var pendingIdentity: Pair<String, String>? = null
+
     fun attachService(service: LanMeshService) {
         serviceRef = service
+        pendingIdentity?.let { (id, name) ->
+            pendingIdentity = null
+            service.configureIdentity(id, name)
+        }
     }
 
     fun attachUi(sink: (String) -> Unit) {
@@ -92,7 +99,12 @@ object LanMeshBus {
     }
 
     fun startDiscovery(peerId: String, peerName: String) {
-        serviceRef?.configureIdentity(peerId, peerName)
+        val srv = serviceRef
+        if (srv != null) {
+            srv.configureIdentity(peerId, peerName)
+        } else {
+            pendingIdentity = peerId to peerName
+        }
     }
 
     fun rename(peerName: String) {
@@ -229,8 +241,9 @@ class LanMeshService : Service() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedId = prefs.getString(KEY_PEER_ID, null)
         val savedName = prefs.getString(KEY_PEER_NAME, null)
+        val defaultModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }
         localPeerId = savedId ?: "android-${Build.MODEL.replace(" ", "")}-${System.currentTimeMillis() % 10000}"
-        localPeerName = savedName ?: Build.MODEL ?: "Android"
+        localPeerName = savedName ?: defaultModel
         if (savedId == null || savedName == null) {
             prefs.edit()
                 .putString(KEY_PEER_ID, localPeerId)
@@ -247,23 +260,27 @@ class LanMeshService : Service() {
     }
 
     fun configureIdentity(peerId: String, peerName: String) {
-        val changed = (peerId != localPeerId) || (peerName != localPeerName)
-        localPeerId = peerId
-        localPeerName = peerName
-        saveIdentity(peerId, peerName)
-        if (changed || !nsdStarted) {
-            restartNsd()
+        executor.execute {
+            val changed = (peerId != localPeerId) || (peerName != localPeerName)
+            localPeerId = peerId
+            localPeerName = peerName
+            saveIdentity(peerId, peerName)
+            if (changed || !nsdStarted) {
+                restartNsd()
+            }
+            triggerImmediateDiscovery()
+            emitPeerList()
         }
-        triggerImmediateDiscovery()
-        emitPeerList()
     }
 
     fun renameLocalPeer(peerName: String) {
-        if (peerName == localPeerName) return
-        localPeerName = peerName
-        saveIdentity(localPeerId, peerName)
-        restartNsd()
-        triggerImmediateDiscovery()
+        executor.execute {
+            if (peerName == localPeerName) return@execute
+            localPeerName = peerName
+            saveIdentity(localPeerId, peerName)
+            restartNsd()
+            triggerImmediateDiscovery()
+        }
     }
 
     fun syncStateToUi() {

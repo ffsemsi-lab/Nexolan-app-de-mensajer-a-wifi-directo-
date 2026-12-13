@@ -105,8 +105,12 @@ export default function App() {
   const isDesktop = useIsDesktop();
 
   const [dark, setDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem(STORAGE_THEME_KEY);
-    if (saved) return saved === 'dark';
+    try {
+      const saved = localStorage.getItem(STORAGE_THEME_KEY);
+      if (saved) return saved === 'dark';
+    } catch {
+      // Ignore storage access issues
+    }
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
   });
 
@@ -160,7 +164,11 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
-    localStorage.setItem(STORAGE_THEME_KEY, dark ? 'dark' : 'light');
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, dark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage access issues
+    }
   }, [dark]);
 
   useEffect(() => {
@@ -173,13 +181,22 @@ export default function App() {
 
   // Allow Android hardware Back button to close active chat before minimizing app
   useEffect(() => {
-    const onNativeBack = () => {
+    const handleBack = () => {
       if (selectedPeerIdRef.current) {
         setSelectedPeerId(null);
+        return true;
       }
+      return false;
     };
+    const onNativeBack = () => {
+      handleBack();
+    };
+    window.__nexolanHandleBack = handleBack;
     window.addEventListener('nexolan:back', onNativeBack);
-    return () => window.removeEventListener('nexolan:back', onNativeBack);
+    return () => {
+      delete window.__nexolanHandleBack;
+      window.removeEventListener('nexolan:back', onNativeBack);
+    };
   }, []);
 
   const cleanupCallMedia = useCallback(() => {
@@ -658,7 +675,7 @@ export default function App() {
   const showMain = isDesktop || Boolean(selectedPeer);
 
   return (
-    <div className="h-dvh w-full bg-[#F5F7F7] dark:bg-[#0A1110] text-slate-900 dark:text-slate-100 flex flex-row overflow-hidden">
+    <div className="h-full w-full bg-[#F5F7F7] dark:bg-[#0A1110] text-slate-900 dark:text-slate-100 flex flex-row overflow-hidden">
       <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
       {/* Device List Sidebar */}

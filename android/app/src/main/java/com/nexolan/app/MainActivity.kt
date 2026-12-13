@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -17,24 +18,32 @@ import android.provider.Settings
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
+    private lateinit var assetLoader: WebViewAssetLoader
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var batteryPromptScheduled = false
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -49,22 +58,43 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        requestNeededPermissions()
-        requestBatteryExemptionOnce()
-        ContextCompat.startForegroundService(this, Intent(this, LanMeshService::class.java))
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#F5F7F7"))
+        }
+        setContentView(rootContainer)
 
-        webView = WebView(this)
-        setContentView(webView)
-
-        val assetLoader = WebViewAssetLoader.Builder()
+        assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
+
+        initWebView()
+
+        ContextCompat.startForegroundService(this, Intent(this, LanMeshService::class.java))
+        requestNeededPermissions()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun initWebView() {
+        webView = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#F5F7F7"))
+        }
+
+        rootContainer.removeAllViews()
+        rootContainer.addView(webView)
 
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = true
             allowFileAccess = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
             mediaPlaybackRequiresUserGesture = false
+            cacheMode = WebSettings.LOAD_NO_CACHE
         }
 
         webView.addJavascriptInterface(NativeBridge(), "NexoLanNative")
@@ -74,7 +104,80 @@ class MainActivity : AppCompatActivity() {
                 view: WebView,
                 request: WebResourceRequest
             ): WebResourceResponse? {
-                return assetLoader.shouldInterceptRequest(request.url)
+                val uri = request.url
+                val host = uri.host ?: ""
+                if (host == "appassets.androidplatform.net") {
+                    val path = uri.path.orEmpty()
+                    val resolvedUri = if (path.isEmpty() || path == "/") {
+                        uri.buildUpon().path("/index.html").build()
+                    } else {
+                        uri
+                    }
+                    val resp = assetLoader.shouldInterceptRequest(resolvedUri)
+                    if (resp != null) {
+                        val lower = (resolvedUri.path ?: "").lowercase()
+                        when {
+                            lower.endsWith(".js") || lower.endsWith(".mjs") ->
+                                resp.mimeType = "application/javascript"
+                            lower.endsWith(".css") ->
+                                resp.mimeType = "text/css"
+                            lower.endsWith(".html") ->
+                                resp.mimeType = "text/html"
+                            lower.endsWith(".svg") ->
+                                resp.mimeType = "image/svg+xml"
+                            lower.endsWith(".json") ->
+                                resp.mimeType = "application/json"
+                        }
+                    }
+                    return resp
+                }
+
+                // Prevent offline DNS/TCP hangs for external requests (e.g. Google Fonts)
+                if (uri.scheme == "http" || uri.scheme == "https") {
+                    return WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                LanMeshBus.flushPending()
+                LanMeshBus.syncStateToUi()
+                if (!batteryPromptScheduled) {
+                    batteryPromptScheduled = true
+                    webView.postDelayed({ requestBatteryExemptionOnce() }, 1200)
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    webView.postDelayed({
+                        if (!isFinishing && !isDestroyed) {
+                            webView.loadUrl("https://appassets.androidplatform.net/index.html")
+                        }
+                    }, 400)
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                if (!isFinishing && !isDestroyed) {
+                    initWebView()
+                    return true
+                }
+                return false
             }
         }
 
@@ -134,6 +237,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (this::webView.isInitialized) {
+            webView.onResume()
+        }
         LanMeshBus.uiVisible = true
         ContextCompat.startForegroundService(this, Intent(this, LanMeshService::class.java))
         LanMeshBus.flushPending()
@@ -142,18 +248,34 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         LanMeshBus.uiVisible = false
+        if (this::webView.isInitialized) {
+            webView.onPause()
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
         LanMeshBus.detachUi()
+        if (this::webView.isInitialized) {
+            webView.destroy()
+        }
         super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (this::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
+        if (this::webView.isInitialized) {
+            webView.evaluateJavascript(
+                "(function(){ return window.__nexolanHandleBack ? window.__nexolanHandleBack() : false; })()"
+            ) { result ->
+                if (result != "true") {
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        moveTaskToBack(true)
+                    }
+                }
+            }
         } else {
             moveTaskToBack(true)
         }
@@ -204,6 +326,7 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("BatteryLife")
     private fun requestBatteryExemptionOnce() {
+        if (isFinishing || isDestroyed) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val prefs = getSharedPreferences("nexolan_prefs", Context.MODE_PRIVATE)
         if (prefs.getBoolean("battery_prompted", false)) return
