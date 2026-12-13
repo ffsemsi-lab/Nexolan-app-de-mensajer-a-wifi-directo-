@@ -223,7 +223,14 @@ class MainActivity : AppCompatActivity() {
     inner class NativeBridge {
         @JavascriptInterface
         fun getDeviceInfo(): String {
+            val prefs = getSharedPreferences("nexolan_prefs", Context.MODE_PRIVATE)
+            var savedId = prefs.getString("peer_id", null)
+            if (savedId.isNullOrBlank()) {
+                savedId = "android-${Build.MODEL.replace(" ", "")}-${System.currentTimeMillis() % 10000}"
+                prefs.edit().putString("peer_id", savedId).apply()
+            }
             return JSONObject().apply {
+                put("id", savedId)
                 put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             }.toString()
         }
@@ -232,6 +239,11 @@ class MainActivity : AppCompatActivity() {
         fun startDiscovery(peerId: String, peerName: String) {
             LanMeshBus.startDiscovery(peerId, peerName)
             LanMeshBus.flushPending()
+        }
+
+        @JavascriptInterface
+        fun rescanPeers() {
+            LanMeshBus.rescan()
         }
 
         @JavascriptInterface

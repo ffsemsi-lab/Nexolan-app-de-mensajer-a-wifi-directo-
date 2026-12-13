@@ -11,6 +11,7 @@ import {
   Paperclip,
   Pencil,
   Phone,
+  RefreshCw,
   Send,
   Smartphone,
   Sun,
@@ -20,7 +21,6 @@ import {
 } from 'lucide-react';
 import { AudioMessagePlayer } from './components/AudioMessagePlayer';
 import { ActiveCallState, CallOverlay } from './components/CallOverlay';
-import { NetworkApkSheet } from './components/NetworkApkSheet';
 import {
   formatDuration,
   formatFileSize,
@@ -31,10 +31,9 @@ import {
 import {
   getOrCreateDeviceName,
   getOrCreateLocalPeerId,
-  isAndroidApkRuntime,
   LanTransport,
 } from './lib/lanTransport';
-import type { ChatMessage, DeviceKind, LanPeer, NetworkInfo } from './types/chat';
+import type { ChatMessage, DeviceKind, LanPeer } from './types/chat';
 
 const STORAGE_MESSAGES_KEY = 'nexolan_messages_v1';
 const STORAGE_THEME_KEY = 'nexolan_theme_v1';
@@ -48,6 +47,20 @@ function loadSavedMessages(): Record<string, ChatMessage[]> {
   } catch {
     return {};
   }
+}
+
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : false
+  );
+
+  useEffect(() => {
+    const onResize = () => setIsDesktop(window.innerWidth >= 1024);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  return isDesktop;
 }
 
 function DeviceAvatar({ kind, active }: { kind: DeviceKind; active?: boolean }) {
@@ -65,13 +78,14 @@ function DeviceAvatar({ kind, active }: { kind: DeviceKind; active?: boolean }) 
   );
 }
 
-function AppIconThumb() {
+function AppIconThumb({ size = 'sm' }: { size?: 'sm' | 'lg' }) {
   const [imgError, setImgError] = useState(false);
+  const dim = size === 'lg' ? 'w-20 h-20 rounded-3xl' : 'w-9 h-9 rounded-xl';
 
   if (imgError) {
     return (
-      <div className="w-9 h-9 rounded-xl bg-[#133532] flex items-center justify-center shrink-0">
-        <Wifi className="w-5 h-5 text-emerald-400" />
+      <div className={`${dim} bg-[#133532] flex items-center justify-center shrink-0`}>
+        <Wifi className={size === 'lg' ? 'w-9 h-9 text-emerald-400' : 'w-5 h-5 text-emerald-400'} />
       </div>
     );
   }
@@ -82,12 +96,14 @@ function AppIconThumb() {
       alt="NexoLAN"
       referrerPolicy="no-referrer"
       onError={() => setImgError(true)}
-      className="w-9 h-9 rounded-xl object-cover shrink-0"
+      className={`${dim} object-cover shrink-0`}
     />
   );
 }
 
 export default function App() {
+  const isDesktop = useIsDesktop();
+
   const [dark, setDark] = useState<boolean>(() => {
     const saved = localStorage.getItem(STORAGE_THEME_KEY);
     if (saved) return saved === 'dark';
@@ -108,12 +124,7 @@ export default function App() {
 
   const [draftText, setDraftText] = useState('');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
-  const [apkSheetOpen, setApkSheetOpen] = useState(false);
-  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
-    if (typeof Notification === 'undefined') return isAndroidApkRuntime();
-    return Notification.permission === 'granted' || isAndroidApkRuntime();
-  });
+  const [scanning, setScanning] = useState(false);
 
   // Voice recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -160,21 +171,16 @@ export default function App() {
     }
   }, [messagesByPeer]);
 
+  // Allow Android hardware Back button to close active chat before minimizing app
   useEffect(() => {
-    if (isAndroidApkRuntime()) {
-      setNetworkInfo({
-        hostname: deviceName,
-        port: 8765,
-        addresses: [],
-        mode: 'android-native',
-      });
-      return;
-    }
-    fetch('/api/network-info')
-      .then((res) => res.json())
-      .then((data: NetworkInfo) => setNetworkInfo(data))
-      .catch(() => {});
-  }, [deviceName]);
+    const onNativeBack = () => {
+      if (selectedPeerIdRef.current) {
+        setSelectedPeerId(null);
+      }
+    };
+    window.addEventListener('nexolan:back', onNativeBack);
+    return () => window.removeEventListener('nexolan:back', onNativeBack);
+  }, []);
 
   const cleanupCallMedia = useCallback(() => {
     stopRingtone();
@@ -369,11 +375,9 @@ export default function App() {
       transport.disconnect();
       cleanupCallMedia();
     };
-    // Connect once per peerId mount; renames use transport.rename()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [peerId]);
 
-  // Call duration clock
   useEffect(() => {
     if (activeCall?.status !== 'connected') return;
     const timer = window.setInterval(() => {
@@ -382,7 +386,6 @@ export default function App() {
     return () => clearInterval(timer);
   }, [activeCall?.status]);
 
-  // Scroll to bottom when active chat updates
   const selectedMessages = useMemo(
     () => (selectedPeerId ? messagesByPeer[selectedPeerId] || [] : []),
     [messagesByPeer, selectedPeerId]
@@ -398,6 +401,9 @@ export default function App() {
   );
 
   const openChatWithPeer = (id: string) => {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
     setSelectedPeerId(id);
     setUnreadByPeer((prev) => ({ ...prev, [id]: 0 }));
   };
@@ -414,14 +420,10 @@ export default function App() {
     transportRef.current?.rename(clean);
   };
 
-  const handleRequestNotifications = async () => {
-    if (typeof Notification === 'undefined') return;
-    try {
-      const result = await Notification.requestPermission();
-      setNotificationsEnabled(result === 'granted');
-    } catch {
-      // Ignore unsupported environments
-    }
+  const handleRefreshScan = () => {
+    setScanning(true);
+    transportRef.current?.rescan();
+    window.setTimeout(() => setScanning(false), 1200);
   };
 
   const pushLocalMessage = (msg: ChatMessage) => {
@@ -560,7 +562,7 @@ export default function App() {
     if (!file || !selectedPeer) return;
 
     if (file.size > 25 * 1024 * 1024) {
-      setErrorBanner('El archivo supera 25 MB. Usa archivos más ligeros para transferencia instantánea.');
+      setErrorBanner('El archivo supera 25 MB.');
       return;
     }
 
@@ -652,487 +654,455 @@ export default function App() {
   const formatTime = (ts: number) =>
     new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+  const showSidebar = isDesktop || !selectedPeer;
+  const showMain = isDesktop || Boolean(selectedPeer);
+
   return (
-    <div className="h-dvh w-full bg-[#F5F7F7] dark:bg-[#0A1110] text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row overflow-hidden">
+    <div className="h-dvh w-full bg-[#F5F7F7] dark:bg-[#0A1110] text-slate-900 dark:text-slate-100 flex flex-row overflow-hidden">
       <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
-      {/* Left Sidebar: Discovered Wi-Fi Devices */}
-      <aside
-        className={`${
-          selectedPeerId ? 'hidden lg:flex' : 'flex'
-        } w-full lg:w-[340px] xl:w-[370px] h-full flex-col bg-white dark:bg-[#101B19] border-r border-slate-200/80 dark:border-slate-800/80 shrink-0`}
-      >
-        {/* Top App Bar */}
-        <header className="pt-safe px-4 h-16 flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800/80 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <AppIconThumb />
-            <span className="text-lg font-bold font-display tracking-tight whitespace-nowrap truncate">
-              NexoLAN
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setApkSheetOpen(true)}
-              aria-label="Red Wi-Fi y APK Android"
-              className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            >
-              <Wifi className="w-5 h-5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setDark((d) => !d)}
-              aria-label={dark ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
-              className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            >
-              {dark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-            </button>
-          </div>
-        </header>
-
-        {/* Local Device Name Editor */}
-        <div className="px-4 py-3 border-b border-slate-200/70 dark:border-slate-800/70 bg-slate-50/70 dark:bg-slate-900/40">
-          {editingName ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleSaveDeviceName();
-              }}
-              className="flex items-center gap-2"
-            >
-              <input
-                type="text"
-                value={draftName}
-                onChange={(e) => setDraftName(e.target.value)}
-                maxLength={40}
-                autoFocus
-                placeholder="Nombre de este equipo"
-                className="flex-1 min-h-[40px] px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              />
-              <button
-                type="submit"
-                aria-label="Guardar nombre"
-                className="min-h-[40px] min-w-[40px] rounded-xl bg-emerald-600 text-white flex items-center justify-center hover:bg-emerald-700"
-              >
-                <Check className="w-4 h-4" />
-              </button>
-            </form>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setDraftName(deviceName);
-                setEditingName(true);
-              }}
-              className="w-full min-h-[44px] flex items-center justify-between gap-3 text-left group"
-            >
-              <div className="min-w-0">
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Tu nombre en la red Wi-Fi
-                </p>
-                <p className="text-sm font-semibold truncate">{deviceName}</p>
-              </div>
-              <span className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-400 group-hover:text-emerald-600 group-hover:bg-emerald-50 dark:group-hover:bg-emerald-950/40 transition-colors">
-                <Pencil className="w-4 h-4" />
+      {/* Device List Sidebar */}
+      {showSidebar && (
+        <aside className="w-full lg:w-[340px] xl:w-[370px] h-full flex flex-col bg-white dark:bg-[#101B19] border-r border-slate-200/80 dark:border-slate-800/80 shrink-0">
+          <header className="pt-safe px-4 h-16 flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800/80 shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <AppIconThumb size="sm" />
+              <span className="text-lg font-bold font-display tracking-tight whitespace-nowrap truncate">
+                NexoLAN
               </span>
-            </button>
-          )}
-        </div>
+            </div>
 
-        {/* Network Status Line */}
-        <div className="px-4 py-2.5 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800/60">
-          <div className="flex items-center gap-2">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                socketConnected ? 'bg-emerald-500' : 'bg-amber-500'
-              }`}
-            />
-            <span>
-              {socketConnected ? 'Wi-Fi local listo' : 'Conectando a la red...'}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleRefreshScan}
+                aria-label="Buscar equipos"
+                className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <RefreshCw className={`w-5 h-5 ${scanning ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setDark((d) => !d)}
+                aria-label={dark ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
+                className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                {dark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+              </button>
+            </div>
+          </header>
+
+          {/* Local Device Name Editor */}
+          <div className="px-4 py-3 border-b border-slate-200/70 dark:border-slate-800/70 bg-slate-50/70 dark:bg-slate-900/40">
+            {editingName ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleSaveDeviceName();
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  maxLength={40}
+                  autoFocus
+                  placeholder="Nombre de este equipo"
+                  className="flex-1 min-h-[40px] px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                <button
+                  type="submit"
+                  aria-label="Guardar nombre"
+                  className="min-h-[40px] min-w-[40px] rounded-xl bg-emerald-600 text-white flex items-center justify-center hover:bg-emerald-700"
+                >
+                  <Check className="w-4 h-4" />
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftName(deviceName);
+                  setEditingName(true);
+                }}
+                className="w-full min-h-[44px] flex items-center justify-between gap-3 text-left group"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Tu nombre en el Wi-Fi
+                  </p>
+                  <p className="text-sm font-semibold truncate">{deviceName}</p>
+                </div>
+                <span className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-slate-400 group-hover:text-emerald-600 group-hover:bg-emerald-50 dark:group-hover:bg-emerald-950/40 transition-colors">
+                  <Pencil className="w-4 h-4" />
+                </span>
+              </button>
+            )}
+          </div>
+
+          {/* Network Status Line */}
+          <div className="px-4 py-2.5 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800/60">
+            <div className="flex items-center gap-2">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  socketConnected ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+              />
+              <span>
+                {socketConnected ? 'Conectado al Wi-Fi' : 'Conectando...'}
+              </span>
+            </div>
+            <span className="tabular-nums">
+              {peers.length} {peers.length === 1 ? 'equipo' : 'equipos'}
             </span>
           </div>
-          <span className="tabular-nums">
-            {peers.length} {peers.length === 1 ? 'equipo' : 'equipos'}
-          </span>
-        </div>
 
-        {/* Peers List */}
-        <div className="flex-1 overflow-y-auto">
-          {peers.length === 0 ? (
-            <div className="px-6 py-14 text-center flex flex-col items-center">
-              <div className="w-14 h-14 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-400 mb-4">
-                <Wifi className="w-6 h-6" />
-              </div>
-              <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                Buscando equipos en este Wi-Fi
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 max-w-[260px] leading-relaxed">
-                Abre NexoLAN en otro teléfono conectado al mismo router Wi-Fi para ver su nombre aquí al instante.
-              </p>
-              <button
-                type="button"
-                onClick={() => setApkSheetOpen(true)}
-                className="mt-5 min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors"
-              >
-                Ver enlace Wi-Fi y APK
-              </button>
-            </div>
-          ) : (
-            <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
-              {peers.map((peer) => {
-                const list = messagesByPeer[peer.id] || [];
-                const lastMsg = list[list.length - 1];
-                const unread = unreadByPeer[peer.id] || 0;
-                const active = peer.id === selectedPeerId;
-                const typingState = peerTyping[peer.id];
-
-                let previewText = `${peer.ip} · Tocar para chatear`;
-                if (typingState === 'recording') {
-                  previewText = 'Grabando audio...';
-                } else if (typingState === 'typing') {
-                  previewText = 'Escribiendo...';
-                } else if (lastMsg) {
-                  previewText =
-                    lastMsg.kind === 'text'
-                      ? lastMsg.text || ''
-                      : lastMsg.kind === 'audio'
-                        ? `Nota de voz · ${formatDuration(lastMsg.audioDurationSec || 0)}`
-                        : `Archivo · ${lastMsg.fileName || 'Adjunto'}`;
-                }
-
-                return (
-                  <li key={peer.id}>
-                    <button
-                      type="button"
-                      onClick={() => openChatWithPeer(peer.id)}
-                      className={`w-full min-h-[68px] px-4 py-3 flex items-center gap-3 text-left transition-colors ${
-                        active
-                          ? 'bg-emerald-50/90 dark:bg-emerald-950/30'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                      }`}
-                    >
-                      <DeviceAvatar kind={peer.deviceKind} active={active} />
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-semibold truncate">{peer.name}</span>
-                          {lastMsg && (
-                            <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                              {formatTime(lastMsg.timestamp)}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center justify-between gap-2 mt-0.5">
-                          <span
-                            className={`text-xs truncate ${
-                              typingState && typingState !== 'idle'
-                                ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                : 'text-slate-500 dark:text-slate-400'
-                            }`}
-                          >
-                            {previewText}
-                          </span>
-                          {unread > 0 && (
-                            <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-emerald-600 text-white text-[11px] font-semibold tabular-nums flex items-center justify-center shrink-0">
-                              {unread}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-      </aside>
-
-      {/* Main Conversation Pane */}
-      <main
-        className={`${
-          selectedPeerId ? 'flex' : 'hidden lg:flex'
-        } flex-1 h-full flex-col min-w-0 bg-[#F5F7F7] dark:bg-[#0A1110]`}
-      >
-        {!selectedPeer ? (
-          <div className="flex-1 flex flex-col items-center justify-center px-8 text-center">
-            <img
-              src={APP_ICON_URL}
-              alt="NexoLAN"
-              referrerPolicy="no-referrer"
-              className="w-20 h-20 rounded-3xl object-cover shadow-md mb-5"
-            />
-            <h1 className="text-2xl font-bold font-display tracking-tight text-balance max-w-md">
-              Mensajería rápida por Wi-Fi local
-            </h1>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mt-2 max-w-md leading-relaxed">
-              Pulsa el nombre de cualquier equipo conectado al mismo router para enviar textos, audios, archivos o hacer una llamada directa sin usar internet.
-            </p>
-            <div className="mt-6 flex items-center gap-3">
-              {!notificationsEnabled && (
-                <button
-                  type="button"
-                  onClick={handleRequestNotifications}
-                  className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition-colors"
-                >
-                  Activar notificaciones
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setApkSheetOpen(true)}
-                className="min-h-[44px] px-4 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
-              >
-                Conectar otro equipo
-              </button>
-            </div>
-          </div>
-        ) : (
-          <>
-            {/* Chat Header */}
-            <header className="pt-safe px-3 sm:px-5 h-16 bg-white dark:bg-[#101B19] border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setSelectedPeerId(null)}
-                  aria-label="Volver a equipos"
-                  className="lg:hidden min-h-[44px] min-w-[44px] -ml-1 rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  <ArrowLeft className="w-5 h-5" />
-                </button>
-                <DeviceAvatar kind={selectedPeer.deviceKind} active />
-                <div className="min-w-0">
-                  <h2 className="text-base font-semibold font-display truncate">
-                    {selectedPeer.name}
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                    {peerTyping[selectedPeer.id] === 'recording'
-                      ? 'Grabando nota de voz...'
-                      : peerTyping[selectedPeer.id] === 'typing'
-                        ? 'Escribiendo...'
-                        : `${selectedPeer.ip} · Wi-Fi local`}
-                  </p>
+          {/* Peers List */}
+          <div className="flex-1 overflow-y-auto">
+            {peers.length === 0 ? (
+              <div className="px-6 py-16 text-center flex flex-col items-center">
+                <div className="w-14 h-14 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-400 mb-4">
+                  <Wifi className="w-6 h-6" />
                 </div>
+                <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                  Buscando equipos en este Wi-Fi
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 max-w-[240px] leading-relaxed">
+                  Los dispositivos con NexoLAN en el mismo Wi-Fi aparecerán aquí automáticamente.
+                </p>
               </div>
+            ) : (
+              <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                {peers.map((peer) => {
+                  const list = messagesByPeer[peer.id] || [];
+                  const lastMsg = list[list.length - 1];
+                  const unread = unreadByPeer[peer.id] || 0;
+                  const active = peer.id === selectedPeerId;
+                  const typingState = peerTyping[peer.id];
 
-              <button
-                type="button"
-                onClick={handleStartCall}
-                aria-label="Llamar por Wi-Fi"
-                className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 flex items-center gap-2 text-sm font-medium transition-colors shrink-0"
-              >
-                <Phone className="w-4 h-4" />
-                <span className="hidden sm:inline">Llamar</span>
-              </button>
-            </header>
+                  let previewText = `${peer.ip} · Tocar para chatear`;
+                  if (typingState === 'recording') {
+                    previewText = 'Grabando audio...';
+                  } else if (typingState === 'typing') {
+                    previewText = 'Escribiendo...';
+                  } else if (lastMsg) {
+                    previewText =
+                      lastMsg.kind === 'text'
+                        ? lastMsg.text || ''
+                        : lastMsg.kind === 'audio'
+                          ? `Nota de voz · ${formatDuration(lastMsg.audioDurationSec || 0)}`
+                          : `Archivo · ${lastMsg.fileName || 'Adjunto'}`;
+                  }
 
-            {errorBanner && (
-              <div className="px-4 py-2.5 bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-200 text-xs flex items-center justify-between gap-3">
-                <span>{errorBanner}</span>
-                <button
-                  type="button"
-                  onClick={() => setErrorBanner(null)}
-                  className="font-medium underline shrink-0"
-                >
-                  Cerrar
-                </button>
-              </div>
-            )}
-
-            {/* Messages Feed */}
-            <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-3">
-              {selectedMessages.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-center py-12">
-                  <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-                    Conexión directa con {selectedPeer.name}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Envía un mensaje, nota de voz o archivo al instante.
-                  </p>
-                </div>
-              ) : (
-                selectedMessages.map((msg) => {
-                  const isImage = msg.kind === 'file' && msg.fileMime?.startsWith('image/');
                   return (
-                    <div
-                      key={msg.id}
-                      className={`flex ${msg.fromSelf ? 'justify-end' : 'justify-start'}`}
-                    >
-                      <div
-                        className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 shadow-xs ${
-                          msg.fromSelf
-                            ? 'bg-emerald-600 text-white rounded-br-md'
-                            : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200/70 dark:border-slate-700/70 rounded-bl-md'
+                    <li key={peer.id}>
+                      <button
+                        type="button"
+                        onClick={() => openChatWithPeer(peer.id)}
+                        className={`w-full min-h-[68px] px-4 py-3 flex items-center gap-3 text-left transition-colors ${
+                          active
+                            ? 'bg-emerald-50/90 dark:bg-emerald-950/30'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                         }`}
                       >
-                        {msg.kind === 'text' && (
-                          <p className="text-[15px] leading-relaxed whitespace-pre-wrap break-words">
-                            {msg.text}
-                          </p>
-                        )}
-
-                        {msg.kind === 'audio' && msg.audioDataUrl && (
-                          <AudioMessagePlayer
-                            src={msg.audioDataUrl}
-                            durationSec={msg.audioDurationSec}
-                            fromSelf={msg.fromSelf}
-                          />
-                        )}
-
-                        {msg.kind === 'file' && msg.fileDataUrl && (
-                          <div className="space-y-2">
-                            {isImage && (
-                              <img
-                                src={msg.fileDataUrl}
-                                alt={msg.fileName || 'Imagen recibida'}
-                                referrerPolicy="no-referrer"
-                                className="rounded-xl max-h-64 w-auto object-cover"
-                              />
+                        <DeviceAvatar kind={peer.deviceKind} active={active} />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-semibold truncate">{peer.name}</span>
+                            {lastMsg && (
+                              <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                                {formatTime(lastMsg.timestamp)}
+                              </span>
                             )}
-                            <a
-                              href={msg.fileDataUrl}
-                              download={msg.fileName || 'archivo'}
-                              className={`flex items-center gap-3 p-2.5 rounded-xl transition-colors ${
-                                msg.fromSelf
-                                  ? 'bg-white/15 hover:bg-white/25 text-white'
-                                  : 'bg-slate-100 dark:bg-slate-700/60 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+                          </div>
+                          <div className="flex items-center justify-between gap-2 mt-0.5">
+                            <span
+                              className={`text-xs truncate ${
+                                typingState && typingState !== 'idle'
+                                  ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                  : 'text-slate-500 dark:text-slate-400'
                               }`}
                             >
-                              <div className="w-10 h-10 rounded-lg bg-black/10 dark:bg-white/10 flex items-center justify-center shrink-0">
-                                <FileText className="w-5 h-5" />
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <p className="text-xs font-medium truncate">
-                                  {msg.fileName || 'Archivo'}
-                                </p>
-                                <p
-                                  className={`text-[11px] tabular-nums ${
-                                    msg.fromSelf
-                                      ? 'text-emerald-50/80'
-                                      : 'text-slate-500 dark:text-slate-400'
-                                  }`}
-                                >
-                                  {formatFileSize(msg.fileSize)}
-                                </p>
-                              </div>
-                              <Download className="w-4 h-4 shrink-0" />
-                            </a>
-                          </div>
-                        )}
-
-                        <div
-                          className={`flex items-center justify-end gap-1 mt-1 text-[10px] tabular-nums ${
-                            msg.fromSelf
-                              ? 'text-emerald-100/90'
-                              : 'text-slate-400 dark:text-slate-500'
-                          }`}
-                        >
-                          <span>{formatTime(msg.timestamp)}</span>
-                          {msg.fromSelf && (
-                            <span>
-                              {msg.status === 'delivered' ? (
-                                <CheckCheck className="w-3.5 h-3.5 inline" />
-                              ) : msg.status === 'failed' ? (
-                                <span className="text-rose-200">No enviado</span>
-                              ) : (
-                                <Check className="w-3.5 h-3.5 inline" />
-                              )}
+                              {previewText}
                             </span>
-                          )}
+                            {unread > 0 && (
+                              <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-emerald-600 text-white text-[11px] font-semibold tabular-nums flex items-center justify-center shrink-0">
+                                {unread}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </div>
+                      </button>
+                    </li>
                   );
-                })
-              )}
-              <div ref={messagesEndRef} />
+                })}
+              </ul>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* Main Conversation Pane */}
+      {showMain && (
+        <main className="flex-1 h-full flex flex-col min-w-0 bg-[#F5F7F7] dark:bg-[#0A1110]">
+          {!selectedPeer ? (
+            <div className="flex-1 flex flex-col items-center justify-center px-8 text-center">
+              <AppIconThumb size="lg" />
+              <h1 className="text-xl font-bold font-display tracking-tight mt-5 text-balance max-w-sm">
+                Selecciona un equipo para chatear
+              </h1>
+              <p className="text-sm text-slate-500 dark:text-slate-400 mt-2 max-w-sm leading-relaxed">
+                Pulsa cualquier nombre de la lista para enviar mensajes, notas de voz, archivos o llamar por Wi-Fi local.
+              </p>
             </div>
-
-            {/* Bottom Input / Voice Composer */}
-            <footer className="pb-safe px-3 sm:px-5 py-3 bg-white dark:bg-[#101B19] border-t border-slate-200/80 dark:border-slate-800/80 shrink-0">
-              <input
-                ref={fileInputRef}
-                type="file"
-                className="hidden"
-                onChange={handleFileSelect}
-              />
-
-              {isRecording ? (
-                <div className="flex items-center justify-between gap-3">
+          ) : (
+            <>
+              {/* Chat Header */}
+              <header className="pt-safe px-3 sm:px-5 h-16 bg-white dark:bg-[#101B19] border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2 sm:gap-3 min-w-0">
                   <button
                     type="button"
-                    onClick={() => stopVoiceRecording(true)}
-                    aria-label="Cancelar grabación"
-                    className="min-h-[44px] min-w-[44px] rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 flex items-center justify-center hover:bg-rose-100"
+                    onClick={() => setSelectedPeerId(null)}
+                    aria-label="Volver a equipos"
+                    className="lg:hidden min-h-[44px] min-w-[44px] -ml-1 rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    <Trash2 className="w-5 h-5" />
+                    <ArrowLeft className="w-5 h-5" />
                   </button>
-                  <div className="flex-1 flex items-center gap-3 px-4 min-h-[44px] rounded-2xl bg-slate-100 dark:bg-slate-800">
-                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500" />
-                    <span className="text-sm font-medium">Grabando audio</span>
-                    <span className="ml-auto font-mono text-sm tabular-nums text-slate-600 dark:text-slate-300">
-                      {formatDuration(recordingSec)}
-                    </span>
+                  <DeviceAvatar kind={selectedPeer.deviceKind} active />
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold font-display truncate">
+                      {selectedPeer.name}
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {peerTyping[selectedPeer.id] === 'recording'
+                        ? 'Grabando nota de voz...'
+                        : peerTyping[selectedPeer.id] === 'typing'
+                          ? 'Escribiendo...'
+                          : `${selectedPeer.ip} · Wi-Fi local`}
+                    </p>
                   </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleStartCall}
+                  aria-label="Llamar por Wi-Fi"
+                  className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 flex items-center gap-2 text-sm font-medium transition-colors shrink-0"
+                >
+                  <Phone className="w-4 h-4" />
+                  <span className="hidden sm:inline">Llamar</span>
+                </button>
+              </header>
+
+              {errorBanner && (
+                <div className="px-4 py-2.5 bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-200 text-xs flex items-center justify-between gap-3">
+                  <span>{errorBanner}</span>
                   <button
                     type="button"
-                    onClick={() => stopVoiceRecording(false)}
-                    aria-label="Enviar nota de voz"
-                    className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center gap-2 font-medium text-sm"
+                    onClick={() => setErrorBanner(null)}
+                    className="font-medium underline shrink-0"
                   >
-                    <Send className="w-4 h-4" />
-                    <span className="hidden sm:inline">Enviar</span>
+                    Cerrar
                   </button>
                 </div>
-              ) : (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    handleSendText();
-                  }}
-                  className="flex items-center gap-2"
-                >
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    aria-label="Adjuntar archivo"
-                    className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-                  >
-                    <Paperclip className="w-5 h-5" />
-                  </button>
+              )}
 
-                  <input
-                    type="text"
-                    value={draftText}
-                    onChange={(e) => handleTextChange(e.target.value)}
-                    placeholder="Escribe un mensaje..."
-                    className="flex-1 min-h-[44px] px-4 rounded-2xl bg-slate-100 dark:bg-slate-800/90 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                  />
+              {/* Messages Feed */}
+              <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-3">
+                {selectedMessages.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center py-12">
+                    <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                      Chat con {selectedPeer.name}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                      Envía un mensaje, nota de voz o archivo al instante.
+                    </p>
+                  </div>
+                ) : (
+                  selectedMessages.map((msg) => {
+                    const isImage = msg.kind === 'file' && msg.fileMime?.startsWith('image/');
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`flex ${msg.fromSelf ? 'justify-end' : 'justify-start'}`}
+                      >
+                        <div
+                          className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 shadow-xs ${
+                            msg.fromSelf
+                              ? 'bg-emerald-600 text-white rounded-br-md'
+                              : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200/70 dark:border-slate-700/70 rounded-bl-md'
+                          }`}
+                        >
+                          {msg.kind === 'text' && (
+                            <p className="text-[15px] leading-relaxed whitespace-pre-wrap break-words">
+                              {msg.text}
+                            </p>
+                          )}
 
-                  {draftText.trim() ? (
-                    <button
-                      type="submit"
-                      aria-label="Enviar mensaje"
-                      className="min-h-[44px] min-w-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center transition-transform active:scale-95 shrink-0"
-                    >
-                      <Send className="w-5 h-5" />
-                    </button>
-                  ) : (
+                          {msg.kind === 'audio' && msg.audioDataUrl && (
+                            <AudioMessagePlayer
+                              src={msg.audioDataUrl}
+                              durationSec={msg.audioDurationSec}
+                              fromSelf={msg.fromSelf}
+                            />
+                          )}
+
+                          {msg.kind === 'file' && msg.fileDataUrl && (
+                            <div className="space-y-2">
+                              {isImage && (
+                                <img
+                                  src={msg.fileDataUrl}
+                                  alt={msg.fileName || 'Imagen recibida'}
+                                  referrerPolicy="no-referrer"
+                                  className="rounded-xl max-h-64 w-auto object-cover"
+                                />
+                              )}
+                              <a
+                                href={msg.fileDataUrl}
+                                download={msg.fileName || 'archivo'}
+                                className={`flex items-center gap-3 p-2.5 rounded-xl transition-colors ${
+                                  msg.fromSelf
+                                    ? 'bg-white/15 hover:bg-white/25 text-white'
+                                    : 'bg-slate-100 dark:bg-slate-700/60 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+                                }`}
+                              >
+                                <div className="w-10 h-10 rounded-lg bg-black/10 dark:bg-white/10 flex items-center justify-center shrink-0">
+                                  <FileText className="w-5 h-5" />
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <p className="text-xs font-medium truncate">
+                                    {msg.fileName || 'Archivo'}
+                                  </p>
+                                  <p
+                                    className={`text-[11px] tabular-nums ${
+                                      msg.fromSelf
+                                        ? 'text-emerald-50/80'
+                                        : 'text-slate-500 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    {formatFileSize(msg.fileSize)}
+                                  </p>
+                                </div>
+                                <Download className="w-4 h-4 shrink-0" />
+                              </a>
+                            </div>
+                          )}
+
+                          <div
+                            className={`flex items-center justify-end gap-1 mt-1 text-[10px] tabular-nums ${
+                              msg.fromSelf
+                                ? 'text-emerald-100/90'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                          >
+                            <span>{formatTime(msg.timestamp)}</span>
+                            {msg.fromSelf && (
+                              <span>
+                                {msg.status === 'delivered' ? (
+                                  <CheckCheck className="w-3.5 h-3.5 inline" />
+                                ) : msg.status === 'failed' ? (
+                                  <span className="text-rose-200">No enviado</span>
+                                ) : (
+                                  <Check className="w-3.5 h-3.5 inline" />
+                                )}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Bottom Input / Voice Composer */}
+              <footer className="pb-safe px-3 sm:px-5 py-3 bg-white dark:bg-[#101B19] border-t border-slate-200/80 dark:border-slate-800/80 shrink-0">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  className="hidden"
+                  onChange={handleFileSelect}
+                />
+
+                {isRecording ? (
+                  <div className="flex items-center justify-between gap-3">
                     <button
                       type="button"
-                      onClick={startVoiceRecording}
-                      aria-label="Grabar nota de voz"
-                      className="min-h-[44px] min-w-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center transition-transform active:scale-95 shrink-0"
+                      onClick={() => stopVoiceRecording(true)}
+                      aria-label="Cancelar grabación"
+                      className="min-h-[44px] min-w-[44px] rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 flex items-center justify-center hover:bg-rose-100"
                     >
-                      <Mic className="w-5 h-5" />
+                      <Trash2 className="w-5 h-5" />
                     </button>
-                  )}
-                </form>
-              )}
-            </footer>
-          </>
-        )}
-      </main>
+                    <div className="flex-1 flex items-center gap-3 px-4 min-h-[44px] rounded-2xl bg-slate-100 dark:bg-slate-800">
+                      <span className="w-2.5 h-2.5 rounded-full bg-rose-500" />
+                      <span className="text-sm font-medium">Grabando audio</span>
+                      <span className="ml-auto font-mono text-sm tabular-nums text-slate-600 dark:text-slate-300">
+                        {formatDuration(recordingSec)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => stopVoiceRecording(false)}
+                      aria-label="Enviar nota de voz"
+                      className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center gap-2 font-medium text-sm"
+                    >
+                      <Send className="w-4 h-4" />
+                      <span className="hidden sm:inline">Enviar</span>
+                    </button>
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleSendText();
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      aria-label="Adjuntar archivo"
+                      className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+                    >
+                      <Paperclip className="w-5 h-5" />
+                    </button>
+
+                    <input
+                      type="text"
+                      value={draftText}
+                      onChange={(e) => handleTextChange(e.target.value)}
+                      placeholder="Escribe un mensaje..."
+                      className="flex-1 min-h-[44px] px-4 rounded-2xl bg-slate-100 dark:bg-slate-800/90 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+
+                    {draftText.trim() ? (
+                      <button
+                        type="submit"
+                        aria-label="Enviar mensaje"
+                        className="min-h-[44px] min-w-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center transition-transform active:scale-95 shrink-0"
+                      >
+                        <Send className="w-5 h-5" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={startVoiceRecording}
+                        aria-label="Grabar nota de voz"
+                        className="min-h-[44px] min-w-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center transition-transform active:scale-95 shrink-0"
+                      >
+                        <Mic className="w-5 h-5" />
+                      </button>
+                    )}
+                  </form>
+                )}
+              </footer>
+            </>
+          )}
+        </main>
+      )}
 
       {activeCall && (
         <CallOverlay
@@ -1145,14 +1115,6 @@ export default function App() {
           onToggleMute={handleToggleMute}
         />
       )}
-
-      <NetworkApkSheet
-        open={apkSheetOpen}
-        onClose={() => setApkSheetOpen(false)}
-        networkInfo={networkInfo}
-        notificationsEnabled={notificationsEnabled}
-        onRequestNotifications={handleRequestNotifications}
-      />
     </div>
   );
 }

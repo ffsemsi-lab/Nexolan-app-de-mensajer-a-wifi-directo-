@@ -4,6 +4,7 @@ export interface NexoLanNativeBridge {
   getDeviceInfo?: () => string;
   setDeviceName?: (name: string) => void;
   startDiscovery?: (peerId: string, peerName: string) => void;
+  rescanPeers?: () => void;
   sendMessage?: (jsonPayload: string) => void;
   sendCallSignal?: (jsonPayload: string) => void;
   showMessageNotification?: (senderName: string, preview: string, peerId: string) => void;
@@ -41,6 +42,17 @@ export function detectDeviceKind(): DeviceKind {
 
 export function getOrCreateLocalPeerId(): string {
   const key = 'nexolan_peer_id';
+  if (window.NexoLanNative?.getDeviceInfo) {
+    try {
+      const info = JSON.parse(window.NexoLanNative.getDeviceInfo());
+      if (info?.id) {
+        localStorage.setItem(key, info.id);
+        return info.id;
+      }
+    } catch {
+      // Fallback below
+    }
+  }
   const existing = localStorage.getItem(key);
   if (existing) return existing;
   const generated = `dev-${Math.random().toString(36).slice(2, 10)}`;
@@ -303,6 +315,25 @@ export class LanTransport {
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'peer:rename', name: nextName }));
+    }
+  }
+
+  rescan() {
+    if (isAndroidApkRuntime() && window.NexoLanNative?.rescanPeers) {
+      window.NexoLanNative.rescanPeers();
+      return;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: 'peer:announce',
+          id: this.peerId,
+          name: this.peerName,
+          deviceKind: this.deviceKind,
+        })
+      );
+    } else if (!this.closedByUser) {
+      this.connectWebSocket();
     }
   }
 

@@ -39,6 +39,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -98,6 +99,10 @@ object LanMeshBus {
         serviceRef?.renameLocalPeer(peerName)
     }
 
+    fun rescan() {
+        serviceRef?.triggerImmediateDiscovery()
+    }
+
     fun sendPacket(jsonPayload: String) {
         serviceRef?.sendToPeer(jsonPayload)
     }
@@ -124,7 +129,7 @@ class LanMeshService : Service() {
         private const val SERVICE_TYPE = "_nexolan._tcp."
         private const val LISTEN_PORT = 8765
         private const val BEACON_PORT = 8766
-        private const val PEER_STALE_MS = 22_000L
+        private const val PEER_STALE_MS = 35_000L
         private const val CHANNEL_SERVICE = "nexolan_service"
         private const val CHANNEL_MESSAGES = "nexolan_messages_v2"
         private const val CHANNEL_CALLS = "nexolan_calls_v2"
@@ -133,10 +138,12 @@ class LanMeshService : Service() {
     }
 
     private val executor = Executors.newCachedThreadPool()
+    private val scanExecutor = Executors.newFixedThreadPool(48)
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val peers = ConcurrentHashMap<String, DiscoveredPeer>()
     private val resolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
     private val resolvingNow = AtomicBoolean(false)
+    private val scanningSubnet = AtomicBoolean(false)
 
     private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
@@ -152,6 +159,7 @@ class LanMeshService : Service() {
     private var localPeerName: String = ""
     private var nsdStarted = false
     private var running = false
+    private var tickCount = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -165,6 +173,7 @@ class LanMeshService : Service() {
         registerWifiNetworkWatcher()
         restartNsd()
         startMaintenanceLoop()
+        triggerImmediateDiscovery()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -179,7 +188,6 @@ class LanMeshService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Re-schedule service if user swipes the app away from recents
         val restartIntent = Intent(applicationContext, LanMeshService::class.java)
         val pending = PendingIntent.getService(
             applicationContext,
@@ -212,6 +220,7 @@ class LanMeshService : Service() {
         }
         releaseLocks()
         scheduler.shutdownNow()
+        scanExecutor.shutdownNow()
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -245,7 +254,7 @@ class LanMeshService : Service() {
         if (changed || !nsdStarted) {
             restartNsd()
         }
-        broadcastUdpPresence()
+        triggerImmediateDiscovery()
         emitPeerList()
     }
 
@@ -254,11 +263,16 @@ class LanMeshService : Service() {
         localPeerName = peerName
         saveIdentity(localPeerId, peerName)
         restartNsd()
-        broadcastUdpPresence()
+        triggerImmediateDiscovery()
     }
 
     fun syncStateToUi() {
         emitPeerList()
+    }
+
+    fun triggerImmediateDiscovery() {
+        broadcastUdpPresence()
+        scanLocalSubnetTcp()
     }
 
     private fun createNotificationChannels() {
@@ -325,7 +339,7 @@ class LanMeshService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_notif_chat)
             .setContentTitle("NexoLAN conectado en Wi-Fi")
-            .setContentText("Listo en segundo plano para mensajes y llamadas")
+            .setContentText("Listo para recibir mensajes y llamadas")
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setSilent(true)
@@ -389,7 +403,7 @@ class LanMeshService : Service() {
             override fun onAvailable(network: Network) {
                 scheduler.execute {
                     restartNsd()
-                    broadcastUdpPresence()
+                    triggerImmediateDiscovery()
                 }
             }
         }
@@ -454,20 +468,134 @@ class LanMeshService : Service() {
             val id = json.optString("id")
             val name = json.optString("name")
             val port = json.optInt("port", LISTEN_PORT)
-            if (id.isBlank() || id == localPeerId) return
+            upsertPeer(id, name, senderIp, port)
+        } catch (_: Exception) {
+        }
+    }
 
-            val previous = peers[id]
-            peers[id] = DiscoveredPeer(
-                id = id,
-                name = name.ifBlank { "Equipo Wi-Fi" },
-                ip = senderIp,
-                port = port,
-                lastSeen = System.currentTimeMillis()
-            )
-            if (previous == null || previous.name != name || previous.ip != senderIp) {
-                emitPeerList()
+    private fun upsertPeer(id: String, name: String, ip: String, port: Int) {
+        if (id.isBlank() || id == localPeerId || ip.isBlank()) return
+        val cleanName = name.ifBlank { "Equipo Wi-Fi" }
+
+        // Remove stale entry if the same IP re-registered under a new ID
+        val staleIds = peers.entries
+            .filter { it.value.ip == ip && it.key != id }
+            .map { it.key }
+        for (stale in staleIds) {
+            peers.remove(stale)
+        }
+
+        val previous = peers[id]
+        peers[id] = DiscoveredPeer(
+            id = id,
+            name = cleanName,
+            ip = ip,
+            port = port,
+            lastSeen = System.currentTimeMillis()
+        )
+        if (staleIds.isNotEmpty() || previous == null || previous.name != cleanName || previous.ip != ip) {
+            emitPeerList()
+        }
+    }
+
+    private fun getLocalWifiIpv4(): String? {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                @Suppress("DEPRECATION")
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                    val props = cm.getLinkProperties(net) ?: continue
+                    for (linkAddr in props.linkAddresses) {
+                        val addr = linkAddr.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            return addr.hostAddress
+                        }
+                    }
+                }
             }
         } catch (_: Exception) {
+        }
+
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (iface.isLoopback || !iface.isUp) continue
+                val ifaceName = iface.name.lowercase()
+                for (ifaceAddr in iface.interfaceAddresses) {
+                    val addr = ifaceAddr.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (ifaceName.startsWith("wlan") || ifaceName.startsWith("ap") || ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                            return ip
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun scanLocalSubnetTcp() {
+        if (!running) return
+        if (!scanningSubnet.compareAndSet(false, true)) return
+
+        executor.execute {
+            try {
+                val myIp = getLocalWifiIpv4() ?: return@execute
+                val parts = myIp.split(".")
+                if (parts.size != 4) return@execute
+                val prefix = "${parts[0]}.${parts[1]}.${parts[2]}."
+                val myLastOctet = parts[3].toIntOrNull() ?: -1
+
+                val helloPayload = JSONObject().apply {
+                    put("type", "nexolan:hello")
+                    put("id", localPeerId)
+                    put("name", localPeerName)
+                    put("port", LISTEN_PORT)
+                }.toString()
+
+                val latch = CountDownLatch(253)
+                for (octet in 1..254) {
+                    if (octet == myLastOctet) continue
+                    val targetIp = "$prefix$octet"
+                    scanExecutor.execute {
+                        try {
+                            Socket().use { sock ->
+                                sock.connect(InetSocketAddress(targetIp, LISTEN_PORT), 160)
+                                sock.soTimeout = 500
+                                val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
+                                writer.write(helloPayload)
+                                writer.newLine()
+                                writer.flush()
+
+                                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                                val reply = reader.readLine()
+                                if (reply != null) {
+                                    val json = JSONObject(reply)
+                                    if (json.optString("type") == "nexolan:hello_ack") {
+                                        upsertPeer(
+                                            json.optString("id"),
+                                            json.optString("name"),
+                                            targetIp,
+                                            json.optInt("port", LISTEN_PORT)
+                                        )
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                }
+                latch.await(4, TimeUnit.SECONDS)
+            } finally {
+                scanningSubnet.set(false)
+            }
         }
     }
 
@@ -531,7 +659,15 @@ class LanMeshService : Service() {
     private fun startMaintenanceLoop() {
         scheduler.scheduleWithFixedDelay({
             if (!running) return@scheduleWithFixedDelay
+            tickCount++
             broadcastUdpPresence()
+
+            // Run TCP subnet scan every 8s when UI is open, or every 20s in background
+            val scanEvery = if (LanMeshBus.uiVisible) 2 else 5
+            if (tickCount % scanEvery == 0) {
+                scanLocalSubnetTcp()
+            }
+
             val now = System.currentTimeMillis()
             var removed = false
             val iterator = peers.entries.iterator()
@@ -555,20 +691,35 @@ class LanMeshService : Service() {
                 val line = reader.readLine() ?: return
                 val json = JSONObject(line)
                 val type = json.optString("type")
+                val senderIp = sock.inetAddress?.hostAddress
+
+                if (type == "nexolan:hello") {
+                    if (senderIp != null) {
+                        upsertPeer(
+                            json.optString("id"),
+                            json.optString("name"),
+                            senderIp,
+                            json.optInt("port", LISTEN_PORT)
+                        )
+                    }
+                    val ack = JSONObject().apply {
+                        put("type", "nexolan:hello_ack")
+                        put("id", localPeerId)
+                        put("name", localPeerName)
+                        put("port", LISTEN_PORT)
+                    }.toString()
+                    val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
+                    writer.write(ack)
+                    writer.newLine()
+                    writer.flush()
+                    return
+                }
 
                 if (type == "message:send") {
                     val senderId = json.optString("senderId")
                     val senderName = json.optString("senderName", "Equipo Wi-Fi")
-                    val senderIp = sock.inetAddress?.hostAddress
-                    if (senderId.isNotBlank() && senderIp != null) {
-                        peers[senderId] = DiscoveredPeer(
-                            id = senderId,
-                            name = senderName,
-                            ip = senderIp,
-                            port = LISTEN_PORT,
-                            lastSeen = System.currentTimeMillis()
-                        )
-                        emitPeerList()
+                    if (senderIp != null) {
+                        upsertPeer(senderId, senderName, senderIp, LISTEN_PORT)
                     }
 
                     val msgObj = JSONObject().apply {
@@ -604,6 +755,9 @@ class LanMeshService : Service() {
                 } else if (type == "call:signal") {
                     val fromId = json.optString("fromId")
                     val fromName = json.optString("fromName", "Equipo Wi-Fi")
+                    if (senderIp != null) {
+                        upsertPeer(fromId, fromName, senderIp, LISTEN_PORT)
+                    }
                     val signal = JSONObject().apply {
                         put("callId", json.optString("callId"))
                         put("fromId", fromId)
@@ -702,19 +856,11 @@ class LanMeshService : Service() {
             }
 
             override fun onServiceResolved(resolved: NsdServiceInfo) {
-                val parts = resolved.serviceName.split("|")
+                val peerId = resolved.serviceName.removePrefix("NX_")
+                val attrName = resolved.attributes["n"]?.let { String(it, Charsets.UTF_8) }
                 val ip = resolved.host?.hostAddress
-                if (parts.size >= 3 && ip != null) {
-                    val peerId = parts[1]
-                    val peerName = parts[2]
-                    peers[peerId] = DiscoveredPeer(
-                        id = peerId,
-                        name = peerName,
-                        ip = ip,
-                        port = resolved.port,
-                        lastSeen = System.currentTimeMillis()
-                    )
-                    emitPeerList()
+                if (peerId.isNotBlank() && ip != null) {
+                    upsertPeer(peerId, attrName ?: "Equipo Wi-Fi", ip, resolved.port)
                 }
                 resolvingNow.set(false)
                 processNextResolve()
@@ -727,13 +873,12 @@ class LanMeshService : Service() {
         val mgr = getSystemService(Context.NSD_SERVICE) as NsdManager
         nsdManager = mgr
 
-        val safeName = localPeerName.replace("|", " ").take(24)
-        val serviceName = "NX|$localPeerId|$safeName"
-
+        val serviceName = "NX_${localPeerId.take(28)}"
         val info = NsdServiceInfo().apply {
             this.serviceName = serviceName
             this.serviceType = SERVICE_TYPE
             this.port = LISTEN_PORT
+            setAttribute("n", localPeerName.take(32))
         }
 
         val regListener = object : NsdManager.RegistrationListener {
@@ -751,16 +896,13 @@ class LanMeshService : Service() {
         val discListener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(service: NsdServiceInfo) {
-                if (!service.serviceName.startsWith("NX|")) return
-                if (service.serviceName.startsWith("NX|$localPeerId|")) return
+                if (!service.serviceName.startsWith("NX_")) return
+                if (service.serviceName == "NX_${localPeerId.take(28)}") return
                 resolveQueue.add(service)
                 processNextResolve()
             }
 
-            override fun onServiceLost(service: NsdServiceInfo) {
-                // Rely on UDP heartbeat staleness instead of transient mDNS hiccups
-            }
-
+            override fun onServiceLost(service: NsdServiceInfo) {}
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
